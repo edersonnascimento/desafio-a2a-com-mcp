@@ -1,0 +1,13 @@
+{
+  "name": "central-de-salas-agente",
+  "version": "1.0.0",
+  "description": "Agente A2A da Central de Salas, host MCP por dentro (desafio A Ponte)",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js"
+  }
+}

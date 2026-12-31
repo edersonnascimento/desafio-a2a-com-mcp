@@ -1,0 +1,21 @@
+{
+  "name": "central-de-salas-mcp",
+  "version": "1.0.0",
+  "description": "Servidor MCP das salas de reuniao da Hill Valley Tech (desafio A Ponte)",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "@hono/node-server": "1.19.9"
+  }
+}
