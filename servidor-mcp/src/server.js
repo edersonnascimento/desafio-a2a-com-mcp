@@ -79,7 +79,7 @@ function registrarFerramentas(server) {
       }),
     },
     ({ sala, inicio, fim }) => {
-      validarPedido({ sala, inicio, fim, responsavel: "consulta" });
+      validarPedido({ sala, inicio, fim });
       const emConflito = conflitos(sala, new Date(inicio), new Date(fim));
       const structuredContent = {
         livre: emConflito.length === 0,
@@ -129,17 +129,16 @@ function registrarFerramentas(server) {
 
         const escolhida = resposta?.content?.sala;
         const permitidas = Array.isArray(selado.alternativas) ? selado.alternativas : [];
+        // Escolha fora do enum: re-pausa com as mesmas alternativas, sem
+        // inventar mensagem de erro fora da lista fechada da spec.
         if (!permitidas.includes(escolhida)) {
-          throw new ErroExecucao(`Alternativa invalida: ${escolhida ?? "ausente"}`);
+          return pausarOuErro(ctx, selado, permitidas);
         }
         // Argumentos reenviados pelo cliente nao sao confiaveis: vencem os selados.
-        const { reserva, alts } = tentarReservar({
-          sala: escolhida,
-          inicio: selado.inicio,
-          fim: selado.fim,
-          responsavel: selado.responsavel,
-          alternativasDe: selado.sala,
-        });
+        const { reserva, alts } = tentarReservar(
+          { ...camposPedido(selado), sala: escolhida },
+          selado.sala,
+        );
         if (reserva) return resultadoReserva(reserva);
         return pausarOuErro(ctx, selado, alts);
       }
@@ -151,23 +150,28 @@ function registrarFerramentas(server) {
       // A capability de elicitation em form mode e exigida pelo proprio SDK
       // (MissingRequiredClientCapabilityError -> -32021 + HTTP 400) quando o
       // inputRequired.elicit e construido sem a capability no envelope.
-      const { reserva, alts } = tentarReservar(args);
+      const { reserva, alts } = tentarReservar(camposPedido(args));
       if (reserva) return resultadoReserva(reserva);
       return pausarOuErro(ctx, args, alts);
     },
   );
 }
 
+/** Os quatro campos do pedido, sem campos internos como `alternativasDe`. */
+function camposPedido({ sala, inicio, fim, responsavel }) {
+  return { sala, inicio, fim, responsavel };
+}
+
 // Tenta reservar: sem conflito, cria no mesmo tick do event loop e devolve
-// { reserva } (invariante: uma sala nao tem duas reservas sobrepostas);
-// com conflito, devolve { alts } — as alternativas checam em alternativasDe.
-function tentarReservar({ sala, inicio, fim, responsavel, alternativasDe }) {
-  const i = new Date(inicio);
-  const f = new Date(fim);
-  if (conflitos(sala, i, f).length === 0) {
-    return { reserva: criarReserva({ sala, inicio, fim, responsavel }) };
+// { reserva, alts: [] } (invariante: uma sala nao tem duas reservas sobrepostas);
+// com conflito, devolve { reserva: null, alts } — as alternativas checam em alternativasDe.
+function tentarReservar(pedido, alternativasDe) {
+  const i = new Date(pedido.inicio);
+  const f = new Date(pedido.fim);
+  if (conflitos(pedido.sala, i, f).length === 0) {
+    return { reserva: criarReserva(pedido), alts: [] };
   }
-  return { alts: alternativas(alternativasDe ?? sala, i, f) };
+  return { reserva: null, alts: alternativas(alternativasDe ?? pedido.sala, i, f) };
 }
 
 // Sem alternativas, o erro canonico da spec; com elas, pausa o pedido (MRTR).
@@ -179,10 +183,7 @@ function pausarOuErro(ctx, selado, alts) {
 // Pausa o pedido (MRTR) com um novo requestState e elicitation para as alternativas dadas.
 async function pausarPorAlternativas(ctx, selado, alts) {
   const requestState = await codec.mint({
-    sala: selado.sala,
-    inicio: selado.inicio,
-    fim: selado.fim,
-    responsavel: selado.responsavel,
+    ...camposPedido(selado),
     alternativas: alts,
   }, ctx);
 

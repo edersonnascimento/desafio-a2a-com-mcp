@@ -44,7 +44,9 @@ export class ClienteMCP {
     const corpo = await this.chamar("resources/read", { uri: "politica://uso" }, { nome: "politica://uso" });
     if (corpo.error) throw new Error(`resources/read falhou: ${corpo.error.message}`);
     const texto = (corpo.result?.contents ?? [])[0]?.text ?? "";
-    const versao = (texto.match(/versao:\s*(\S+)/) || [])[1] ?? "";
+    // Spec L195: a versao e a declarada na primeira linha da politica.
+    const primeiraLinha = texto.split(/\r?\n/, 1)[0] ?? "";
+    const versao = (primeiraLinha.match(/^versao:\s*(\S+)/) || [])[1] ?? "";
     return { texto, versao };
   }
 

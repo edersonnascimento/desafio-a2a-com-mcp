@@ -93,6 +93,11 @@ function extrairEnum(inputRequests, chave) {
 const PEDIDO = /^reservar sala=(\S+) inicio=(\S+) fim=(\S+) responsavel=(\S+)/;
 const ESCOLHA = /^escolha=(\S+)/;
 
+function pedidoDoTexto(texto) {
+  const m = texto.match(PEDIDO);
+  return m ? { sala: m[1], inicio: m[2], fim: m[3], responsavel: m[4] } : null;
+}
+
 /** Erro JSON-RPC de parâmetro inválido (-32602), lancao unica nos handlers. */
 function erroRpc(mensagem) {
   const e = new Error(mensagem);
@@ -174,6 +179,13 @@ function concluirChamada(tarefa, resultado, erro) {
   }
 }
 
+/** Retoma a Task pausada: WORKING, retry MRTR e conclusao (ou nova pausa/falha). */
+async function retomarCom(tarefa, inputResponse) {
+  definirEstado(tarefa, "TASK_STATE_WORKING");
+  const { resultado, erro } = await retomar(tarefa, inputResponse);
+  concluirChamada(tarefa, resultado, erro);
+}
+
 async function processarContinuacao(tarefa, escolha) {
   const alternativas = tarefa.mcp?.alternativas ?? [];
   if (!escolha || !alternativas.includes(escolha)) {
@@ -182,17 +194,13 @@ async function processarContinuacao(tarefa, escolha) {
     return;
   }
 
-  definirEstado(tarefa, "TASK_STATE_WORKING");
-  const { resultado, erro } = await retomar(tarefa, { action: "accept", content: { sala: escolha } });
-  concluirChamada(tarefa, resultado, erro);
+  await retomarCom(tarefa, { action: "accept", content: { sala: escolha } });
 }
 
 async function processarRecusa(tarefa) {
-  definirEstado(tarefa, "TASK_STATE_WORKING");
   // O retry de decline normalmente conclui com reservado=false; concluirChamada
   // cobre a anomalia (reserva criada apesar da recusa) refletindo o estado real.
-  const { resultado, erro } = await retomar(tarefa, { action: "decline" });
-  concluirChamada(tarefa, resultado, erro);
+  await retomarCom(tarefa, { action: "decline" });
 }
 
 async function tratarSendMessage(params, traceparent) {
@@ -204,10 +212,7 @@ async function tratarSendMessage(params, traceparent) {
     tarefas.set(tarefa.id, tarefa);
     tarefa.traceparent = traceparent;
     adicionarUsuario(tarefa, message);
-    tarefa.pedido = (() => {
-      const m = texto.match(PEDIDO);
-      return m ? { sala: m[1], inicio: m[2], fim: m[3], responsavel: m[4] } : null;
-    })();
+    tarefa.pedido = pedidoDoTexto(texto);
     await processarNovoPedido(tarefa, texto);
     return { task: publica(tarefa) };
   }

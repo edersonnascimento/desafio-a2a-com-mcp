@@ -8,7 +8,9 @@ const DADOS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../
 
 export const SALAS = JSON.parse(readFileSync(path.join(DADOS, "salas.json"), "utf8"));
 export const POLITICA_TEXTO = readFileSync(path.join(DADOS, "politica-de-uso.md"), "utf8");
-export const POLITICA_VERSAO = (POLITICA_TEXTO.match(/versao:\s*(\S+)/) || [])[1] ?? "";
+// Spec L195: a versao e a declarada na primeira linha da politica.
+const PRIMEIRA_LINHA_POLITICA = POLITICA_TEXTO.split(/\r?\n/, 1)[0] ?? "";
+export const POLITICA_VERSAO = (PRIMEIRA_LINHA_POLITICA.match(/^versao:\s*(\S+)/) || [])[1] ?? "";
 
 // Reservas em memoria: visiveis entre chamadas do mesmo processo, sem sobreviver a restart.
 export const reservas = JSON.parse(readFileSync(path.join(DADOS, "reservas.json"), "utf8"));
@@ -24,6 +26,8 @@ function salaPorId(id) {
 
 function parseHora(iso) {
   const d = new Date(iso);
+  // A spec fecha a lista de mensagens de erro e nao preve uma para data
+  // malformada; o erro canonico de intervalo e o mais proximo.
   if (Number.isNaN(d.getTime())) throw new ErroExecucao("Intervalo invalido: fim deve ser posterior a inicio");
   return d;
 }
@@ -45,7 +49,7 @@ function minutosSp(d) {
  * Valida um pedido de reserva contra a politica. Lanca ErroExecucao com as
  * mensagens exatas que o validador exige.
  */
-export function validarPedido({ sala, inicio, fim, responsavel }) {
+export function validarPedido({ sala, inicio, fim }) {
   if (!salaPorId(sala)) throw new ErroExecucao(`Sala inexistente: ${sala}`);
   const i = parseHora(inicio);
   const f = parseHora(fim);
@@ -58,8 +62,6 @@ export function validarPedido({ sala, inicio, fim, responsavel }) {
     throw new ErroExecucao("Fora da janela de uso: a politica permite reservas entre 08:00 e 20:00");
   if (f.getTime() - i.getTime() > 2 * 60 * 60 * 1000)
     throw new ErroExecucao("Duracao acima do limite: a politica permite no maximo 2 horas");
-  if (typeof responsavel !== "string" || responsavel.trim() === "")
-    throw new ErroExecucao("Responsavel obrigatorio");
   return { i, f };
 }
 

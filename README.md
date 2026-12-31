@@ -61,7 +61,7 @@ e o ponto em que o `requestState` volta para o servidor, em `agente/src/server.j
 1. **Pausa** — em `concluirChamada()`: quando o resultado do `tools/call` em
    `reservar_sala` vem com `resultType: "input_required"`, o agente extrai a
    elicitation (`inputRequests[chave].params.requestedSchema.properties.sala.enum`),
-   guarda `{ chave, requestState, enum }` na Task (`tarefa.mcp`) e define o estado
+   guarda `{ chave, requestState, alternativas }` na Task (`tarefa.mcp`) e define o estado
    `TASK_STATE_INPUT_REQUIRED` com a mensagem `alternativas: <ids separados por
    vírgula e espaço>`, na ordem do enum. O `requestState` nunca sai da Task: a
    função `publica()` monta a Task para o wire apenas com
