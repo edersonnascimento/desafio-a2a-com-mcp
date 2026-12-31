@@ -85,9 +85,10 @@ cliente não vencem). Nenhuma sessão: tudo viaja no `requestState`.
 - **`requestState`**: protegido por HMAC-SHA256 com o codec do SDK
   (`createRequestStateCodec`, assinatura `v1.<payload>.<mac>` — assinado, não
   cifrado; o conteúdo pode ser lido, não adulterado). A chave vem de
-  `REQUEST_STATE_SECRET` (nunca hardcoded; sem a variável, um segredo aleatório
-  é gerado e persistido em `servidor-mcp/.secret-request-state`, gitignored,
-  para sobreviver a restarts). Expiração de **15 minutos** (`ttlSeconds: 900`).
+  `REQUEST_STATE_SECRET` (nunca hardcoded, no mínimo 32 bytes de
+  aleatoriedade — gere com `python3 -c "import secrets; print(secrets.token_hex(32))"`
+  e exporte; sem a variável, ou com menos de 32 bytes, o servidor falha na
+  subida com exit 1). Expiração de **15 minutos** (`ttlSeconds: 900`).
   Verificação falha fechada: `codec.verify` roda no hook
   `requestState.verify` do servidor antes do handler; estado adulterado ou
   expirado responde `-32602` ("Invalid or expired requestState").

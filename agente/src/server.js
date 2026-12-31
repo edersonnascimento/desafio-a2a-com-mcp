@@ -27,7 +27,7 @@ function criarTarefa() {
     status: { state: "TASK_STATE_SUBMITTED" },
     history: [],
     artifacts: [],
-    mcp: null, // { chave, requestState, enum, traceparent } enquanto pausada
+    mcp: null, // { chave, requestState, alternativas } enquanto pausada
     traceparent: null,
   };
 }
@@ -55,8 +55,8 @@ function adicionarUsuario(tarefa, message) {
 }
 
 function artifactReserva(tarefa, structuredContent, politica) {
-  // Campos do contrato (spec L323) mais `reservado`, exigido pela suite de
-  // QA (QA-46). Campos internos como `motivo` nao vazam para o wire.
+  // Apenas os campos do contrato do artifact (spec L315-327). Campos internos
+  // como `reservado` e `motivo` nao vazam para o wire.
   tarefa.artifacts.push({
     artifactId: novoId("art"),
     name: "reserva",
@@ -68,7 +68,6 @@ function artifactReserva(tarefa, structuredContent, politica) {
         fim: structuredContent.fim,
         responsavel: structuredContent.responsavel,
         politica,
-        reservado: structuredContent.reservado,
       }),
     }],
   });
@@ -93,6 +92,13 @@ function extrairEnum(inputRequests, chave) {
 
 const PEDIDO = /^reservar sala=(\S+) inicio=(\S+) fim=(\S+) responsavel=(\S+)/;
 const ESCOLHA = /^escolha=(\S+)/;
+
+/** Erro JSON-RPC de parâmetro inválido (-32602), lancao unica nos handlers. */
+function erroRpc(mensagem) {
+  const e = new Error(mensagem);
+  e.code = -32602;
+  return e;
+}
 
 /** Chama o MCP e devolve { ok, resultado, erro } sem decidir dominio no agente. */
 async function chamarMcp(fn, traceparent) {
@@ -119,8 +125,15 @@ function montarRetry(tarefa, inputResponse) {
   };
 }
 
-async function processarNovoPedido(tarefa, textoPedido, traceparent) {
-  tarefa.traceparent = traceparent ?? tarefa.traceparent;
+/** Retry MRTR pelo MCP: id JSON-RPC novo, mesmo pedido, requestState ecoado. */
+async function retomar(tarefa, inputResponse) {
+  return chamarMcp(
+    (tp) => mcp.chamar("tools/call", montarRetry(tarefa, inputResponse), { traceparent: tp, nome: "reservar_sala" }),
+    tarefa.traceparent,
+  );
+}
+
+async function processarNovoPedido(tarefa, textoPedido) {
   if (!tarefa.pedido) {
     // Spec L209: a Task transita por SUBMITTED e WORKING antes de qualquer estado terminal.
     definirEstado(tarefa, "TASK_STATE_WORKING");
@@ -145,9 +158,9 @@ function concluirChamada(tarefa, resultado, erro) {
   }
   if (resultado?.resultType === "input_required") {
     const chave = Object.keys(resultado.inputRequests ?? {})[0];
-    const enumSalas = extrairEnum(resultado.inputRequests, chave);
-    tarefa.mcp = { chave, requestState: resultado.requestState, enum: enumSalas };
-    definirEstado(tarefa, "TASK_STATE_INPUT_REQUIRED", `alternativas: ${enumSalas.join(", ")}`);
+    const alternativas = extrairEnum(resultado.inputRequests, chave);
+    tarefa.mcp = { chave, requestState: resultado.requestState, alternativas };
+    definirEstado(tarefa, "TASK_STATE_INPUT_REQUIRED", `alternativas: ${alternativas.join(", ")}`);
     return;
   }
   const estruturado = resultado?.structuredContent ?? {};
@@ -161,42 +174,25 @@ function concluirChamada(tarefa, resultado, erro) {
   }
 }
 
-async function processarContinuacao(tarefa, textoPedido, traceparent) {
-  if (traceparent) tarefa.traceparent = traceparent;
-  const m = textoPedido.match(ESCOLHA);
-  const escolha = m?.[1];
-  const { enum: enumSalas } = tarefa.mcp ?? {};
-
-  if (!escolha || !enumSalas?.includes(escolha)) {
+async function processarContinuacao(tarefa, escolha) {
+  const alternativas = tarefa.mcp?.alternativas ?? [];
+  if (!escolha || !alternativas.includes(escolha)) {
     // Fora do enum (ou sem escolha): mantem a pausa e repete as alternativas.
-    definirEstado(tarefa, "TASK_STATE_INPUT_REQUIRED", `alternativas: ${(enumSalas ?? []).join(", ")}`);
+    definirEstado(tarefa, "TASK_STATE_INPUT_REQUIRED", `alternativas: ${alternativas.join(", ")}`);
     return;
   }
 
   definirEstado(tarefa, "TASK_STATE_WORKING");
-  const params = montarRetry(tarefa, { action: "accept", content: { sala: escolha } });
-  const { resultado, erro } = await chamarMcp(
-    // Retry MRTR: mesmo pedido, id JSON-RPC novo, inputResponses e requestState ecoado.
-    (tp) => mcp.chamar("tools/call", params, { traceparent: tp, nome: "reservar_sala" }),
-    tarefa.traceparent,
-  );
+  const { resultado, erro } = await retomar(tarefa, { action: "accept", content: { sala: escolha } });
   concluirChamada(tarefa, resultado, erro);
 }
 
 async function processarRecusa(tarefa) {
   definirEstado(tarefa, "TASK_STATE_WORKING");
-  const params = montarRetry(tarefa, { action: "decline" });
-  const { resultado, erro } = await chamarMcp(
-    // Retry MRTR: mesmo pedido, id JSON-RPC novo, inputResponses e requestState ecoado.
-    (tp) => mcp.chamar("tools/call", params, { traceparent: tp, nome: "reservar_sala" }),
-    tarefa.traceparent,
-  );
-  if (erro) {
-    concluirChamada(tarefa, null, erro);
-    return;
-  }
-  tarefa.mcp = null;
-  definirEstado(tarefa, "TASK_STATE_CANCELED", "Reserva recusada pelo usuario.");
+  // O retry de decline normalmente conclui com reservado=false; concluirChamada
+  // cobre a anomalia (reserva criada apesar da recusa) refletindo o estado real.
+  const { resultado, erro } = await retomar(tarefa, { action: "decline" });
+  concluirChamada(tarefa, resultado, erro);
 }
 
 async function tratarSendMessage(params, traceparent) {
@@ -206,50 +202,39 @@ async function tratarSendMessage(params, traceparent) {
   if (!message.taskId) {
     const tarefa = criarTarefa();
     tarefas.set(tarefa.id, tarefa);
+    tarefa.traceparent = traceparent;
     adicionarUsuario(tarefa, message);
     tarefa.pedido = (() => {
       const m = texto.match(PEDIDO);
       return m ? { sala: m[1], inicio: m[2], fim: m[3], responsavel: m[4] } : null;
     })();
-    await processarNovoPedido(tarefa, texto, traceparent);
+    await processarNovoPedido(tarefa, texto);
     return { task: publica(tarefa) };
   }
 
   const tarefa = tarefas.get(message.taskId);
-  if (!tarefa) {
-    const e = new Error(`Task nao encontrada: ${message.taskId}`);
-    e.code = -32602;
-    throw e;
-  }
-  if (TERMINAIS.has(tarefa.status.state)) {
-    const e = new Error(`Task em estado terminal (${tarefa.status.state}) nao aceita novas mensagens.`);
-    e.code = -32602;
-    throw e;
-  }
-  adicionarUsuario(tarefa, message);
+  if (!tarefa) throw erroRpc(`Task nao encontrada: ${message.taskId}`);
+  if (TERMINAIS.has(tarefa.status.state))
+    throw erroRpc(`Task em estado terminal (${tarefa.status.state}) nao aceita novas mensagens.`);
+  if (tarefa.status.state !== "TASK_STATE_INPUT_REQUIRED" || !tarefa.mcp)
+    throw erroRpc(`Task em estado ${tarefa.status.state} sem pedido de informacao pendente.`);
 
-  if (tarefa.status.state !== "TASK_STATE_INPUT_REQUIRED" || !tarefa.mcp) {
-    const e = new Error(`Task em estado ${tarefa.status.state} sem pedido de informacao pendente.`);
-    e.code = -32602;
-    throw e;
-  }
+  // So mensagem aceita entra no history; traceparent atualizado num ponto so.
+  if (traceparent) tarefa.traceparent = traceparent;
+  adicionarUsuario(tarefa, message);
 
   const escolha = texto.match(ESCOLHA)?.[1];
   if (escolha === "recusar") {
     await processarRecusa(tarefa);
   } else {
-    await processarContinuacao(tarefa, texto, traceparent);
+    await processarContinuacao(tarefa, escolha);
   }
   return { task: publica(tarefa) };
 }
 
 function tratarGetTask(params) {
   const tarefa = tarefas.get(params?.id);
-  if (!tarefa) {
-    const e = new Error(`Task nao encontrada: ${params?.id}`);
-    e.code = -32602;
-    throw e;
-  }
+  if (!tarefa) throw erroRpc(`Task nao encontrada: ${params?.id}`);
   return { task: publica(tarefa) };
 }
 
@@ -300,9 +285,8 @@ const servidor = http.createServer(async (req, res) => {
       corpo = null;
     }
     const id = corpo?.id ?? null;
-    const responder = responderJson;
     if (!corpo || corpo.jsonrpc !== "2.0" || !corpo.method) {
-      responder(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
+      responderJson(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
       return;
     }
     try {
@@ -314,9 +298,9 @@ const servidor = http.createServer(async (req, res) => {
       } else {
         throw Object.assign(new Error(`Method not found: ${corpo.method}`), { code: -32601 });
       }
-      responder(200, { jsonrpc: "2.0", id, result: resultado });
+      responderJson(200, { jsonrpc: "2.0", id, result: resultado });
     } catch (e) {
-      responder(200, { jsonrpc: "2.0", id, error: { code: e.code ?? -32603, message: e.message } });
+      responderJson(200, { jsonrpc: "2.0", id, error: { code: e.code ?? -32603, message: e.message } });
     }
     return;
   }
