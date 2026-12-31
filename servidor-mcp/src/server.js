@@ -140,14 +140,25 @@ function registrarFerramentas(server) {
         if (!permitidas.includes(escolhida)) {
           throw new ErroExecucao(`Alternativa invalida: ${escolhida ?? "ausente"}`);
         }
-        // Argumentos reenviados pelo cliente nao sao confiaveis: vencem os selados.
-        const reserva = criarReserva({
-          sala: escolhida,
-          inicio: selado.inicio,
-          fim: selado.fim,
-          responsavel: selado.responsavel,
-        });
-        return resultadoReserva(reserva);
+        // A alternativa pode ter sido ocupada entre a pausa e o retry: revalida o
+        // conflito antes de reservar (invariante: uma sala nao tem duas reservas
+        // sobrepostas). Checagem e criacao acontecem no mesmo tick do event loop.
+        const i = new Date(selado.inicio);
+        const f = new Date(selado.fim);
+        if (conflitos(escolhida, i, f).length === 0) {
+          // Argumentos reenviados pelo cliente nao sao confiaveis: vencem os selados.
+          return resultadoReserva(criarReserva({
+            sala: escolhida,
+            inicio: selado.inicio,
+            fim: selado.fim,
+            responsavel: selado.responsavel,
+          }));
+        }
+        const alts = alternativas(selado.sala, i, f);
+        if (alts.length === 0) {
+          throw new ErroExecucao("Sem alternativas disponiveis no intervalo");
+        }
+        return pausarPorAlternativas(ctx, selado, alts);
       }
 
       // ----- Pedido novo: valida politica, resolve conflito ou reserva.
@@ -168,30 +179,38 @@ function registrarFerramentas(server) {
       if (alts.length === 0) {
         throw new ErroExecucao("Sem alternativas disponiveis no intervalo");
       }
-
-      const requestState = await codec.mint({
-        sala: args.sala,
-        inicio: args.inicio,
-        fim: args.fim,
-        responsavel: args.responsavel,
-        alternativas: alts,
-        chave: CHAVE_ELICITACAO,
-      }, ctx);
-
-      const elicitation = inputRequired.elicit({
-        message: "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
-        mode: "form",
-        requestedSchema: z.object({
-          sala: z.enum(alts).describe("Sala alternativa escolhida"),
-        }),
-      });
-
-      return inputRequired({
-        requestState,
-        inputRequests: { [CHAVE_ELICITACAO]: elicitation },
-      });
+      return pausarPorAlternativas(
+        ctx,
+        { sala: args.sala, inicio: args.inicio, fim: args.fim, responsavel: args.responsavel },
+        alts,
+      );
     },
   );
+}
+
+// Pausa o pedido (MRTR) com um novo requestState e elicitation para as alternativas dadas.
+async function pausarPorAlternativas(ctx, selado, alts) {
+  const requestState = await codec.mint({
+    sala: selado.sala,
+    inicio: selado.inicio,
+    fim: selado.fim,
+    responsavel: selado.responsavel,
+    alternativas: alts,
+    chave: CHAVE_ELICITACAO,
+  }, ctx);
+
+  const elicitation = inputRequired.elicit({
+    message: "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
+    mode: "form",
+    requestedSchema: z.object({
+      sala: z.enum(alts).describe("Sala alternativa escolhida"),
+    }),
+  });
+
+  return inputRequired({
+    requestState,
+    inputRequests: { [CHAVE_ELICITACAO]: elicitation },
+  });
 }
 
 function resultadoReserva(reserva) {
