@@ -55,11 +55,6 @@ export class ClienteMCP {
       { ...opcoes, nome: "reservar_sala" },
     );
   }
-
-  /** Retry MRTR: mesmo pedido, id JSON-RPC novo, inputResponses e requestState ecoado. */
-  retomarReserva(params, opcoes = {}) {
-    return this.chamar("tools/call", params, { ...opcoes, nome: "reservar_sala" });
-  }
 }
 
 export function textoDeResultado(resultado) {

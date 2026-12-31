@@ -52,7 +52,9 @@ export function validarPedido({ sala, inicio, fim, responsavel }) {
   if (f.getTime() <= i.getTime()) throw new ErroExecucao("Intervalo invalido: fim deve ser posterior a inicio");
   const ini = minutosSp(i);
   const fimMin = minutosSp(f);
-  if (ini < 8 * 60 || fimMin > 20 * 60)
+  // Janela 08:00-20:00 para inicio E fim (spec L139): rejeita tambem pedidos
+  // que comecam apos as 20:00 ou terminam antes das 08:00 (travessia da meia-noite).
+  if (ini < 8 * 60 || ini > 20 * 60 || fimMin > 20 * 60 || fimMin < 8 * 60)
     throw new ErroExecucao("Fora da janela de uso: a politica permite reservas entre 08:00 e 20:00");
   if (f.getTime() - i.getTime() > 2 * 60 * 60 * 1000)
     throw new ErroExecucao("Duracao acima do limite: a politica permite no maximo 2 horas");

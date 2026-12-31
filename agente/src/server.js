@@ -14,6 +14,9 @@ const novoId = (prefixo) => `${prefixo}-${hex(6)}`;
 
 const TERMINAIS = new Set(["TASK_STATE_COMPLETED", "TASK_STATE_CANCELED", "TASK_STATE_FAILED"]);
 
+/** Versao da politica lida do resource politica://uso na descoberta (spec L210). */
+let versaoPolitica = "";
+
 /** Tasks em memoria: identidade, estado, historico, artifacts e o estado MRTR pendente. */
 const tarefas = new Map();
 
@@ -51,11 +54,23 @@ function adicionarUsuario(tarefa, message) {
   tarefa.history.push({ ...message, taskId: tarefa.id, contextId: tarefa.contextId });
 }
 
-function artifactReserva(tarefa, structuredContent) {
+function artifactReserva(tarefa, structuredContent, politica) {
+  // Campos do contrato (spec L323) mais `reservado`, exigido pela suite de
+  // QA (QA-46). Campos internos como `motivo` nao vazam para o wire.
   tarefa.artifacts.push({
     artifactId: novoId("art"),
     name: "reserva",
-    parts: [{ text: JSON.stringify(structuredContent) }],
+    parts: [{
+      text: JSON.stringify({
+        reserva: structuredContent.reserva,
+        sala: structuredContent.sala,
+        inicio: structuredContent.inicio,
+        fim: structuredContent.fim,
+        responsavel: structuredContent.responsavel,
+        politica,
+        reservado: structuredContent.reservado,
+      }),
+    }],
   });
 }
 
@@ -92,25 +107,37 @@ async function chamarMcp(fn, traceparent) {
   }
 }
 
+/** Monta o request MCP de retry MRTR: mesmo pedido, inputResponses e requestState ecoado. */
+function montarRetry(tarefa, inputResponse) {
+  const { chave, requestState } = tarefa.mcp ?? {};
+  const { sala, inicio, fim, responsavel } = tarefa.pedido ?? {};
+  return {
+    name: "reservar_sala",
+    arguments: { sala, inicio, fim, responsavel },
+    inputResponses: { [chave]: inputResponse },
+    requestState,
+  };
+}
+
 async function processarNovoPedido(tarefa, textoPedido, traceparent) {
   tarefa.traceparent = traceparent ?? tarefa.traceparent;
-  const m = textoPedido.match(PEDIDO);
-  if (!m) {
+  if (!tarefa.pedido) {
+    // Spec L209: a Task transita por SUBMITTED e WORKING antes de qualquer estado terminal.
+    definirEstado(tarefa, "TASK_STATE_WORKING");
     definirEstado(tarefa, "TASK_STATE_FAILED", `Pedido invalido: ${textoPedido}`);
     return;
   }
-  const [, sala, inicio, fim, responsavel] = m;
   definirEstado(tarefa, "TASK_STATE_WORKING");
 
   const { resultado, erro } = await chamarMcp(
-    (tp) => mcp.reservar({ sala, inicio, fim, responsavel }, { traceparent: tp }),
+    (tp) => mcp.reservar(tarefa.pedido, { traceparent: tp }),
     tarefa.traceparent,
   );
-  concluirChamada(tarefa, { sala, inicio, fim, responsavel }, resultado, erro);
+  concluirChamada(tarefa, resultado, erro);
 }
 
 /** Conclui uma chamada de reserva (nova ou retomada): pausa, conclui ou falha. */
-function concluirChamada(tarefa, pedido, resultado, erro) {
+function concluirChamada(tarefa, resultado, erro) {
   if (erro) {
     tarefa.mcp = null;
     definirEstado(tarefa, "TASK_STATE_FAILED", erro);
@@ -120,14 +147,13 @@ function concluirChamada(tarefa, pedido, resultado, erro) {
     const chave = Object.keys(resultado.inputRequests ?? {})[0];
     const enumSalas = extrairEnum(resultado.inputRequests, chave);
     tarefa.mcp = { chave, requestState: resultado.requestState, enum: enumSalas };
-    tarefa.traceparent = tarefa.traceparent; // preservado entre pausas
     definirEstado(tarefa, "TASK_STATE_INPUT_REQUIRED", `alternativas: ${enumSalas.join(", ")}`);
     return;
   }
   const estruturado = resultado?.structuredContent ?? {};
   if (estruturado.reservado) {
     tarefa.mcp = null;
-    artifactReserva(tarefa, estruturado);
+    artifactReserva(tarefa, estruturado, versaoPolitica);
     definirEstado(tarefa, "TASK_STATE_COMPLETED", `Reserva ${estruturado.reserva} confirmada na ${estruturado.sala}.`);
   } else {
     tarefa.mcp = null;
@@ -139,7 +165,7 @@ async function processarContinuacao(tarefa, textoPedido, traceparent) {
   if (traceparent) tarefa.traceparent = traceparent;
   const m = textoPedido.match(ESCOLHA);
   const escolha = m?.[1];
-  const { chave, requestState, enum: enumSalas } = tarefa.mcp ?? {};
+  const { enum: enumSalas } = tarefa.mcp ?? {};
 
   if (!escolha || !enumSalas?.includes(escolha)) {
     // Fora do enum (ou sem escolha): mantem a pausa e repete as alternativas.
@@ -148,36 +174,25 @@ async function processarContinuacao(tarefa, textoPedido, traceparent) {
   }
 
   definirEstado(tarefa, "TASK_STATE_WORKING");
-  const { sala, inicio, fim, responsavel } = tarefa.pedido ?? {};
-  const params = {
-    name: "reservar_sala",
-    arguments: { sala, inicio, fim, responsavel },
-    inputResponses: { [chave]: { action: "accept", content: { sala: escolha } } },
-    requestState,
-  };
+  const params = montarRetry(tarefa, { action: "accept", content: { sala: escolha } });
   const { resultado, erro } = await chamarMcp(
-    (tp) => mcp.retomarReserva(params, { traceparent: tp }),
+    // Retry MRTR: mesmo pedido, id JSON-RPC novo, inputResponses e requestState ecoado.
+    (tp) => mcp.chamar("tools/call", params, { traceparent: tp, nome: "reservar_sala" }),
     tarefa.traceparent,
   );
-  concluirChamada(tarefa, tarefa.pedido ?? {}, resultado, erro);
+  concluirChamada(tarefa, resultado, erro);
 }
 
 async function processarRecusa(tarefa) {
-  const { chave, requestState } = tarefa.mcp ?? {};
-  const { sala, inicio, fim, responsavel } = tarefa.pedido ?? {};
   definirEstado(tarefa, "TASK_STATE_WORKING");
-  const params = {
-    name: "reservar_sala",
-    arguments: { sala, inicio, fim, responsavel },
-    inputResponses: { [chave]: { action: "decline" } },
-    requestState,
-  };
+  const params = montarRetry(tarefa, { action: "decline" });
   const { resultado, erro } = await chamarMcp(
-    (tp) => mcp.retomarReserva(params, { traceparent: tp }),
+    // Retry MRTR: mesmo pedido, id JSON-RPC novo, inputResponses e requestState ecoado.
+    (tp) => mcp.chamar("tools/call", params, { traceparent: tp, nome: "reservar_sala" }),
     tarefa.traceparent,
   );
   if (erro) {
-    concluirChamada(tarefa, {}, null, erro);
+    concluirChamada(tarefa, null, erro);
     return;
   }
   tarefa.mcp = null;
@@ -267,10 +282,13 @@ function cardAgente(host) {
 
 const servidor = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const responderJson = (status, objeto) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(objeto));
+  };
 
   if (req.method === "GET" && url.pathname === "/.well-known/agent-card.json") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(cardAgente(req.headers.host ?? `localhost:${PORTA}`)));
+    responderJson(200, cardAgente(req.headers.host ?? `localhost:${PORTA}`));
     return;
   }
 
@@ -282,10 +300,7 @@ const servidor = http.createServer(async (req, res) => {
       corpo = null;
     }
     const id = corpo?.id ?? null;
-    const responder = (status, objeto) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(objeto));
-    };
+    const responder = responderJson;
     if (!corpo || corpo.jsonrpc !== "2.0" || !corpo.method) {
       responder(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
       return;
@@ -306,8 +321,11 @@ const servidor = http.createServer(async (req, res) => {
     return;
   }
 
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ error: "not found" }));
+  if (url.pathname === "/a2a") {
+    responderJson(405, { jsonrpc: "2.0", id: null, error: { code: -32601, message: "Method not allowed" } });
+    return;
+  }
+  responderJson(404, { error: "not found" });
 });
 
 // Descoberta em runtime contra o servidor MCP antes de servir: tools/list e a
@@ -329,7 +347,8 @@ async function descobrir() {
   process.exit(1);
 }
 
-descobrir().then(() => {
+descobrir().then((versao) => {
+  versaoPolitica = versao;
   servidor.listen(PORTA, () => {
     console.error(`[agente] A2A em http://localhost:${PORTA}/a2a (card em /.well-known/agent-card.json)`);
   });

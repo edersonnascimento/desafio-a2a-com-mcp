@@ -2,8 +2,6 @@
 // Streamable HTTP sem sessao na porta 7301, caminho /mcp, revisao 2026-07-28.
 // SDK oficial @modelcontextprotocol/server v2 (ESM, Node 20+).
 import http from "node:http";
-import fs from "node:fs";
-import { randomBytes } from "node:crypto";
 import { McpServer, createMcpHandler, createRequestStateCodec, inputRequired, inputResponse } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
@@ -14,27 +12,21 @@ import {
 
 const PORTA = Number(process.env.PORT ?? 7301);
 const CHAVE_ELICITACAO = "__main__:escolha_de_sala";
+const SEM_ALTERNATIVAS = "Sem alternativas disponiveis no intervalo";
 
 // ---------------------------------------------------------------------------
-// Segredo de integridade do requestState: nunca hardcoded. Vem de
-// REQUEST_STATE_SECRET (>= 32 bytes); sem a variavel, um segredo aleatorio e
-// persistido em arquivo local (gitignored) para sobreviver a restarts.
+// Segredo de integridade do requestState: nunca hardcoded e nunca persistido
+// em disco. Vem exclusivamente da variavel de ambiente REQUEST_STATE_SECRET,
+// com no minimo 32 bytes; sem ela (ou curta demais) o servidor falha na
+// inicializacao (spec L183/L353).
 // ---------------------------------------------------------------------------
 function carregarSegredo() {
-  const doEnv = process.env.REQUEST_STATE_SECRET;
-  if (doEnv && doEnv.length >= 32) return doEnv;
-  if (doEnv) {
-    console.error("[mcp] REQUEST_STATE_SECRET com menos de 32 bytes; ignorada.");
+  const segredo = process.env.REQUEST_STATE_SECRET;
+  if (!segredo || segredo.length < 32) {
+    console.error("[mcp] REQUEST_STATE_SECRET ausente ou com menos de 32 bytes: o servidor nao sobe sem a chave de integridade do requestState.");
+    process.exit(1);
   }
-  const arquivo = new URL("../.secret-request-state", import.meta.url);
-  try {
-    const salvo = fs.readFileSync(arquivo, "utf8").trim();
-    if (salvo.length >= 32) return salvo;
-  } catch { /* primeira execucao */ }
-  const gerado = randomBytes(32).toString("hex");
-  fs.writeFileSync(arquivo, gerado, { mode: 0o600 });
-  console.error("[mcp] REQUEST_STATE_SECRET ausente: gerado segredo aleatorio em servidor-mcp/.secret-request-state (defina a variavel de ambiente para controle total).");
-  return gerado;
+  return segredo;
 }
 
 const codec = createRequestStateCodec({ key: carregarSegredo(), ttlSeconds: 900 });
@@ -156,14 +148,15 @@ function registrarFerramentas(server) {
         }
         const alts = alternativas(selado.sala, i, f);
         if (alts.length === 0) {
-          throw new ErroExecucao("Sem alternativas disponiveis no intervalo");
+          throw new ErroExecucao(SEM_ALTERNATIVAS);
         }
         return pausarPorAlternativas(ctx, selado, alts);
       }
 
       // ----- Pedido novo: valida politica, resolve conflito ou reserva.
       validarPedido(args);
-      const { i, f } = { i: new Date(args.inicio), f: new Date(args.fim) };
+      const i = new Date(args.inicio);
+      const f = new Date(args.fim);
 
       if (conflitos(args.sala, i, f).length === 0) {
         return resultadoReserva(criarReserva({
@@ -177,7 +170,7 @@ function registrarFerramentas(server) {
       // inputRequired.elicit e construido sem a capability no envelope.
       const alts = alternativas(args.sala, i, f);
       if (alts.length === 0) {
-        throw new ErroExecucao("Sem alternativas disponiveis no intervalo");
+        throw new ErroExecucao(SEM_ALTERNATIVAS);
       }
       return pausarPorAlternativas(
         ctx,
@@ -269,6 +262,10 @@ const handler = createMcpHandler(novaInstancia, {
 const nodeHandler = toNodeHandler(handler);
 
 const servidor = http.createServer(async (req, res) => {
+  const responderJson = (status, objeto) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(objeto));
+  };
   if (req.method === "POST" && (req.url === "/mcp" || req.url?.startsWith("/mcp?"))) {
     // Registra no stderr o minimo exigido: metodo, id e traceparent (quando vier).
     let corpo;
@@ -285,14 +282,12 @@ const servidor = http.createServer(async (req, res) => {
     await nodeHandler(req, res, corpo ?? undefined);
     return;
   }
-  if (req.method === "GET" && req.url?.startsWith("/mcp")) {
+  if (req.url?.startsWith("/mcp")) {
     // Streamable HTTP stateless: sem canal de leitura do servidor.
-    res.writeHead(405, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32601, message: "Method not allowed." }, id: null }));
+    responderJson(405, { jsonrpc: "2.0", error: { code: -32601, message: "Method not allowed." }, id: null });
     return;
   }
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32601, message: "Not found" }, id: null }));
+  responderJson(404, { jsonrpc: "2.0", error: { code: -32601, message: "Not found" }, id: null });
 });
 
 servidor.listen(PORTA, () => {
